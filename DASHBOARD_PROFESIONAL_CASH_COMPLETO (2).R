@@ -22,7 +22,8 @@ pacman::p_load(
   shiny, shinydashboard, shinyWidgets, shinycssloaders,
   dplyr, tidyr, data.table, lubridate, stringr, janitor,
   ggplot2, plotly, DT, scales,
-  readxl, openxlsx, readr
+  readxl, openxlsx, readr,
+  DBI, odbc  # Para conexión SQL Server
 )
 
 options(scipen = 999, digits = 2)
@@ -34,6 +35,131 @@ cat("✅ Librerías cargadas\n\n")
 
 MESES_NOMBRES <- c("Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
                    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre")
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONFIGURACIÓN SQL SERVER
+# ══════════════════════════════════════════════════════════════════════════════
+SQL_CONFIG <- list(
+  server = "10.1.3.46",
+  database = "Cash",
+  uid = "dmviera",
+  pwd = "Cash2008"
+)
+
+# Función para conectar a SQL Server
+conectar_sql <- function() {
+  tryCatch({
+    conn <- dbConnect(
+      odbc(),
+      Driver = "ODBC Driver 17 for SQL Server",
+      Server = SQL_CONFIG$server,
+      Database = SQL_CONFIG$database,
+      UID = SQL_CONFIG$uid,
+      PWD = SQL_CONFIG$pwd,
+      TrustServerCertificate = "yes"
+    )
+    return(conn)
+  }, error = function(e) {
+    cat("Error conectando a SQL Server:", e$message, "\n")
+    return(NULL)
+  })
+}
+
+# Función para cargar Monitor Cobranzas (Cobranza + Juridica, sin filtro de fecha)
+cargar_monitor_cobranzas <- function() {
+  tryCatch({
+    conn <- conectar_sql()
+    if(is.null(conn)) return(NULL)
+
+    cat("Cargando datos de Monitor Cobranzas...\n")
+
+    # Query para Funcionarios (Cobranza + Juridica, sin filtro de fecha)
+    query_funcionarios <- "
+    SELECT
+        g.descripcion AS Campania,
+        g.realizador AS Realizador,
+        CONVERT(VARCHAR(7), gpcd.fechaEmision, 120) AS AnoMes,
+        COUNT(*) AS Funcionario,
+        SUM(CASE WHEN gpcd.contactabilidad = 1 THEN 1 ELSE 0 END) AS Contactados
+    FROM GestionadosPorCampanaDiario gpcd WITH(NOLOCK)
+    INNER JOIN Gestion g ON gpcd.idGestion = g.idGestion
+    INNER JOIN GestionesLlamadoFlujoCJV glf ON gpcd.idGestion = glf.idGestion
+    WHERE g.realizador IN ('Cobranza', 'Juridica')
+    GROUP BY g.descripcion, g.realizador, CONVERT(VARCHAR(7), gpcd.fechaEmision, 120)
+    "
+
+    # Query para Sistema
+    query_sistema <- "
+    SELECT
+        g.descripcion AS Campania,
+        g.realizador AS Realizador,
+        CONVERT(VARCHAR(7), gr.fechaEmision, 120) AS AnoMes,
+        COUNT(*) AS Sistema
+    FROM GestionResultado gr WITH(NOLOCK)
+    INNER JOIN Gestion g ON gr.idGestion = g.idGestion
+    INNER JOIN GestionesLlamadoFlujoCJV glf ON gr.idGestion = glf.idGestion
+    WHERE g.realizador IN ('Cobranza', 'Juridica')
+      AND gr.idSucursal != 81 AND gr.idUsuario = 2
+    GROUP BY g.descripcion, g.realizador, CONVERT(VARCHAR(7), gr.fechaEmision, 120)
+    "
+
+    # Query para Montos
+    query_montos <- "
+    SELECT
+        Campania = Campana,
+        CASE WHEN LOWER(Sucursal) = 'cobranza' THEN 'Cobranza'
+             WHEN LOWER(Sucursal) = 'juridica' THEN 'Juridica'
+             ELSE Sucursal END AS Realizador,
+        CONVERT(VARCHAR(7), FechaObservacion, 120) AS AnoMes,
+        SUM(ISNULL(carga, 0)) AS Carga,
+        SUM(ISNULL(Gestionados, 0)) AS Gestionados,
+        SUM(ISNULL(MontoaCobrar, 0)) AS MontoACobrar,
+        SUM(ISNULL(MontoCobrado, 0)) AS MontoCobrado,
+        SUM(ISNULL(PagoCuota, 0)) AS PagoCuota
+    FROM DatosMonitorCobranza WITH(NOLOCK)
+    WHERE LOWER(Sucursal) IN ('cobranza', 'juridica')
+    GROUP BY Campana, Sucursal, CONVERT(VARCHAR(7), FechaObservacion, 120)
+    "
+
+    df_func <- dbGetQuery(conn, query_funcionarios)
+    df_sist <- dbGetQuery(conn, query_sistema)
+    df_montos <- dbGetQuery(conn, query_montos)
+
+    dbDisconnect(conn)
+
+    # Unir datos
+    df_completo <- df_func %>%
+      full_join(df_sist, by = c("Campania", "Realizador", "AnoMes")) %>%
+      full_join(df_montos, by = c("Campania", "Realizador", "AnoMes")) %>%
+      mutate(
+        Campania = coalesce(Campania, "Sin Campania"),
+        Realizador = coalesce(Realizador, "Sin Realizador"),
+        AnoMes = coalesce(AnoMes, "Sin Fecha"),
+        Anio = as.numeric(substr(AnoMes, 1, 4)),
+        Mes = as.numeric(substr(AnoMes, 6, 7)),
+        MesNombre = ifelse(!is.na(Mes) & Mes >= 1 & Mes <= 12, MESES_NOMBRES[Mes], ""),
+        Funcionario = coalesce(Funcionario, 0),
+        Sistema = coalesce(Sistema, 0),
+        Contactados = coalesce(Contactados, 0),
+        Carga = coalesce(Carga, 0),
+        MontoACobrar = coalesce(MontoACobrar, 0),
+        MontoCobrado = coalesce(MontoCobrado, 0),
+        PagoCuota = coalesce(PagoCuota, 0),
+        Completados = Funcionario + Sistema,
+        NoContactados = Funcionario - Contactados,
+        PctCompletado = ifelse(Carga > 0, round(Completados * 100 / Carga, 1), NA),
+        PctContactabilidad = ifelse(Funcionario > 0, round(Contactados * 100 / Funcionario, 1), NA),
+        PctCobrado = ifelse(MontoACobrar > 0, round(MontoCobrado * 100 / MontoACobrar, 1), NA)
+      )
+
+    cat(sprintf("Monitor Cobranzas: %d registros cargados\n", nrow(df_completo)))
+    return(df_completo)
+
+  }, error = function(e) {
+    cat("Error cargando Monitor Cobranzas:", e$message, "\n")
+    return(NULL)
+  })
+}
 
 # CSS Profesional
 CUSTOM_CSS <- "
@@ -315,6 +441,7 @@ ui <- dashboardPage(
       menuItem("📢 Campañas", tabName = "campanias", icon = icon("bullhorn")),
       menuItem("📱 Canales", tabName = "canales", icon = icon("mobile-alt")),
       menuItem("⚖️ Comparativas", tabName = "comparativas", icon = icon("balance-scale")),
+      menuItem("📊 Monitor Cobranzas", tabName = "monitor_cobranzas", icon = icon("database")),
       menuItem("⚙️ Configuración", tabName = "config", icon = icon("cog"))
     )
   ),
@@ -538,7 +665,77 @@ ui <- dashboardPage(
       ),
       
       # ═══════════════════════════════════════════════════════════════════════
-      # TAB 8: CONFIGURACIÓN
+      # TAB 8: MONITOR COBRANZAS (SQL Server)
+      # ═══════════════════════════════════════════════════════════════════════
+      tabItem(tabName = "monitor_cobranzas",
+        h2(icon("database"), " Monitor Cobranzas y Jurídica"),
+        p("Datos desde SQL Server - Cobranza y Jurídica sin filtro de fecha"),
+
+        fluidRow(
+          column(3, uiOutput("kpi_mc_funcionario")),
+          column(3, uiOutput("kpi_mc_sistema")),
+          column(3, uiOutput("kpi_mc_contactados")),
+          column(3, uiOutput("kpi_mc_completados"))
+        ),
+
+        fluidRow(
+          column(3, uiOutput("kpi_mc_monto_cobrar")),
+          column(3, uiOutput("kpi_mc_monto_cobrado")),
+          column(3, uiOutput("kpi_mc_pct_cobrado")),
+          column(3,
+            div(class = "plot-container", style = "padding: 15px;",
+                actionButton("btn_cargar_monitor", "🔄 Cargar desde SQL",
+                            class = "btn-cash", style = "width: 100%;"),
+                br(), br(),
+                selectInput("filtro_mc_realizador", "Realizador:",
+                           choices = c("Todos" = "all", "Cobranza", "Juridica"),
+                           selected = "all"),
+                selectInput("filtro_mc_anio", "Año:",
+                           choices = c("Todos" = "all"), selected = "all")
+            )
+          )
+        ),
+
+        fluidRow(
+          column(6, div(class = "plot-container",
+                       h4(icon("chart-bar"), "Funcionario vs Sistema por Mes"),
+                       withSpinner(plotlyOutput("plot_mc_func_sist", height = "400px"),
+                                  color = "#1e3a8a"))),
+          column(6, div(class = "plot-container",
+                       h4(icon("chart-line"), "Evolución Montos"),
+                       withSpinner(plotlyOutput("plot_mc_montos", height = "400px"),
+                                  color = "#10b981")))
+        ),
+
+        fluidRow(
+          column(6, div(class = "plot-container",
+                       h4(icon("chart-pie"), "Distribución por Realizador"),
+                       withSpinner(plotlyOutput("plot_mc_pie_realizador", height = "400px"),
+                                  color = "#8b5cf6"))),
+          column(6, div(class = "plot-container",
+                       h4(icon("percent"), "% Cobrado por Mes"),
+                       withSpinner(plotlyOutput("plot_mc_pct_cobrado", height = "400px"),
+                                  color = "#f59e0b")))
+        ),
+
+        fluidRow(
+          column(12, div(class = "plot-container",
+                        h4(icon("table"), "Detalle por Campaña y Mes"),
+                        withSpinner(DTOutput("tabla_monitor_cobranzas")),
+                        hr(),
+                        downloadButton("export_monitor_cobranzas", "📥 Exportar Excel",
+                                     class = "btn-success")))
+        ),
+
+        fluidRow(
+          column(12, div(class = "plot-container",
+                        h4(icon("table"), "Totales por Realizador"),
+                        withSpinner(DTOutput("tabla_mc_totales"))))
+        )
+      ),
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # TAB 9: CONFIGURACIÓN
       # ═══════════════════════════════════════════════════════════════════════
       tabItem(tabName = "config",
         h2(icon("cog"), " Configuración y Carga de Datos"),
@@ -586,6 +783,7 @@ server <- function(input, output, session) {
   # ═══ REACTIVE VALUES ═══
   datos_gestores_rv <- reactiveVal(NULL)
   datos_campanias_rv <- reactiveVal(NULL)
+  datos_monitor_rv <- reactiveVal(NULL)  # Monitor Cobranzas desde SQL
   
   # ═══ CARGA INICIAL ═══
   observe({
@@ -1320,6 +1518,217 @@ server <- function(input, output, session) {
     c <- cargar_campanias_csv_local(input$upload_campanias$datapath)
     if(!is.null(c)) datos_campanias_rv(c)
   })
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # MONITOR COBRANZAS - SERVER LOGIC
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  # Cargar datos desde SQL
+  observeEvent(input$btn_cargar_monitor, {
+    withProgress(message = "Conectando a SQL Server...", {
+      incProgress(0.3, detail = "Ejecutando consultas...")
+      datos <- cargar_monitor_cobranzas()
+      if(!is.null(datos)) {
+        datos_monitor_rv(datos)
+        # Actualizar filtro de años
+        anios <- sort(unique(datos$Anio[!is.na(datos$Anio)]), decreasing = TRUE)
+        updateSelectInput(session, "filtro_mc_anio",
+                         choices = c("Todos" = "all", anios))
+        showNotification(sprintf("✅ Monitor Cobranzas: %d registros", nrow(datos)),
+                        type = "message")
+      } else {
+        showNotification("❌ Error al cargar datos", type = "error")
+      }
+    })
+  })
+
+  # Datos filtrados de Monitor
+  datos_monitor_filtrados <- reactive({
+    req(datos_monitor_rv())
+    df <- datos_monitor_rv()
+
+    if(!is.null(input$filtro_mc_realizador) && input$filtro_mc_realizador != "all")
+      df <- df %>% filter(Realizador == input$filtro_mc_realizador)
+
+    if(!is.null(input$filtro_mc_anio) && input$filtro_mc_anio != "all")
+      df <- df %>% filter(Anio == as.numeric(input$filtro_mc_anio))
+
+    return(df)
+  })
+
+  # KPIs Monitor Cobranzas
+  output$kpi_mc_funcionario <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$Funcionario, na.rm = TRUE)
+    div(class = "kpi-card kpi-card-blue",
+        div(class = "kpi-label", "FUNCIONARIO"),
+        div(class = "kpi-value", format(val, big.mark = ",")))
+  })
+
+  output$kpi_mc_sistema <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$Sistema, na.rm = TRUE)
+    div(class = "kpi-card kpi-card-green",
+        div(class = "kpi-label", "SISTEMA"),
+        div(class = "kpi-value", format(val, big.mark = ",")))
+  })
+
+  output$kpi_mc_contactados <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$Contactados, na.rm = TRUE)
+    div(class = "kpi-card kpi-card-purple",
+        div(class = "kpi-label", "CONTACTADOS"),
+        div(class = "kpi-value", format(val, big.mark = ",")))
+  })
+
+  output$kpi_mc_completados <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$Completados, na.rm = TRUE)
+    div(class = "kpi-card kpi-card-orange",
+        div(class = "kpi-label", "COMPLETADOS"),
+        div(class = "kpi-value", format(val, big.mark = ",")))
+  })
+
+  output$kpi_mc_monto_cobrar <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$MontoACobrar, na.rm = TRUE) / 1000000
+    div(class = "kpi-card kpi-card-blue",
+        div(class = "kpi-label", "MONTO A COBRAR"),
+        div(class = "kpi-value", sprintf("$%.1fM", val)))
+  })
+
+  output$kpi_mc_monto_cobrado <- renderUI({
+    req(datos_monitor_filtrados())
+    val <- sum(datos_monitor_filtrados()$MontoCobrado, na.rm = TRUE) / 1000000
+    div(class = "kpi-card kpi-card-green",
+        div(class = "kpi-label", "MONTO COBRADO"),
+        div(class = "kpi-value", sprintf("$%.1fM", val)))
+  })
+
+  output$kpi_mc_pct_cobrado <- renderUI({
+    req(datos_monitor_filtrados())
+    cobrar <- sum(datos_monitor_filtrados()$MontoACobrar, na.rm = TRUE)
+    cobrado <- sum(datos_monitor_filtrados()$MontoCobrado, na.rm = TRUE)
+    pct <- ifelse(cobrar > 0, cobrado * 100 / cobrar, 0)
+    div(class = "kpi-card kpi-card-orange",
+        div(class = "kpi-label", "% COBRADO"),
+        div(class = "kpi-value", sprintf("%.1f%%", pct)))
+  })
+
+  # Gráficos Monitor Cobranzas
+  output$plot_mc_func_sist <- renderPlotly({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      filter(!is.na(AnoMes) & AnoMes != "Sin Fecha") %>%
+      group_by(AnoMes) %>%
+      summarise(Funcionario = sum(Funcionario, na.rm = TRUE),
+                Sistema = sum(Sistema, na.rm = TRUE), .groups = "drop") %>%
+      arrange(AnoMes)
+
+    if(nrow(df) == 0) return(NULL)
+
+    plot_ly(df, x = ~AnoMes) %>%
+      add_bars(y = ~Funcionario, name = "Funcionario", marker = list(color = "#3b82f6")) %>%
+      add_bars(y = ~Sistema, name = "Sistema", marker = list(color = "#10b981")) %>%
+      layout(barmode = "group",
+             xaxis = list(title = "Período"),
+             yaxis = list(title = "Cantidad"))
+  })
+
+  output$plot_mc_montos <- renderPlotly({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      filter(!is.na(AnoMes) & AnoMes != "Sin Fecha") %>%
+      group_by(AnoMes) %>%
+      summarise(ACobrar = sum(MontoACobrar, na.rm = TRUE) / 1000000,
+                Cobrado = sum(MontoCobrado, na.rm = TRUE) / 1000000, .groups = "drop") %>%
+      arrange(AnoMes)
+
+    if(nrow(df) == 0) return(NULL)
+
+    plot_ly(df, x = ~AnoMes) %>%
+      add_lines(y = ~ACobrar, name = "A Cobrar ($M)", line = list(color = "#3b82f6", width = 3)) %>%
+      add_lines(y = ~Cobrado, name = "Cobrado ($M)", line = list(color = "#10b981", width = 3)) %>%
+      layout(xaxis = list(title = "Período"),
+             yaxis = list(title = "Millones $"))
+  })
+
+  output$plot_mc_pie_realizador <- renderPlotly({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      group_by(Realizador) %>%
+      summarise(Total = sum(Completados, na.rm = TRUE), .groups = "drop") %>%
+      filter(Total > 0)
+
+    if(nrow(df) == 0) return(NULL)
+
+    plot_ly(df, labels = ~Realizador, values = ~Total, type = "pie",
+            marker = list(colors = c("#3b82f6", "#f59e0b")),
+            textinfo = "label+percent") %>%
+      layout(showlegend = TRUE)
+  })
+
+  output$plot_mc_pct_cobrado <- renderPlotly({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      filter(!is.na(AnoMes) & AnoMes != "Sin Fecha") %>%
+      group_by(AnoMes) %>%
+      summarise(ACobrar = sum(MontoACobrar, na.rm = TRUE),
+                Cobrado = sum(MontoCobrado, na.rm = TRUE), .groups = "drop") %>%
+      mutate(PctCobrado = ifelse(ACobrar > 0, Cobrado * 100 / ACobrar, 0)) %>%
+      arrange(AnoMes)
+
+    if(nrow(df) == 0) return(NULL)
+
+    plot_ly(df, x = ~AnoMes, y = ~PctCobrado, type = "scatter", mode = "lines+markers",
+            line = list(color = "#f59e0b", width = 3),
+            marker = list(size = 10, color = "#f59e0b")) %>%
+      layout(xaxis = list(title = "Período"),
+             yaxis = list(title = "% Cobrado"))
+  })
+
+  # Tablas Monitor Cobranzas
+  output$tabla_monitor_cobranzas <- renderDT({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      select(AnoMes, Realizador, Campania, Funcionario, Sistema, Completados,
+             Contactados, MontoACobrar, MontoCobrado, PctCobrado) %>%
+      arrange(desc(AnoMes), Realizador, Campania)
+
+    datatable(df,
+             options = list(pageLength = 15, scrollX = TRUE),
+             rownames = FALSE, filter = "top") %>%
+      formatCurrency(c("MontoACobrar", "MontoCobrado"), "$", digits = 0, mark = ",") %>%
+      formatRound("PctCobrado", 1)
+  })
+
+  output$tabla_mc_totales <- renderDT({
+    req(datos_monitor_filtrados())
+    df <- datos_monitor_filtrados() %>%
+      group_by(Realizador) %>%
+      summarise(
+        Funcionario = sum(Funcionario, na.rm = TRUE),
+        Sistema = sum(Sistema, na.rm = TRUE),
+        Completados = sum(Completados, na.rm = TRUE),
+        Contactados = sum(Contactados, na.rm = TRUE),
+        MontoACobrar = sum(MontoACobrar, na.rm = TRUE),
+        MontoCobrado = sum(MontoCobrado, na.rm = TRUE),
+        .groups = "drop"
+      ) %>%
+      mutate(PctCobrado = ifelse(MontoACobrar > 0, MontoCobrado * 100 / MontoACobrar, 0))
+
+    datatable(df, options = list(dom = "t"), rownames = FALSE) %>%
+      formatCurrency(c("MontoACobrar", "MontoCobrado"), "$", digits = 0, mark = ",") %>%
+      formatRound("PctCobrado", 1)
+  })
+
+  output$export_monitor_cobranzas <- downloadHandler(
+    filename = function() { paste0("Monitor_Cobranzas_", Sys.Date(), ".xlsx") },
+    content = function(file) {
+      req(datos_monitor_filtrados())
+      write.xlsx(datos_monitor_filtrados(), file)
+    }
+  )
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
